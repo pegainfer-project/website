@@ -64,12 +64,7 @@ We first measured the expert portion: grouped GEMM. Within an EP group, an exper
 
 On one B300, we measured per-layer grouped-GEMM latency while sweeping the modeled EP width and tokens per rank. The microbenchmark uses the DeepGEMM masked kernel with NVFP4 weights and locked clocks. NVFP4 is half the bytes of the deployed FP8 checkpoint, so the absolute latency understates FP8 expert reads; the scaling trend across widths is the useful result.
 
-| Tokens per rank | EP4 | EP8 | EP16 | EP32 | EP64 |
-| --- | --- | --- | --- | --- | --- |
-| 16 | 481 µs | 274 µs | 154 µs | 90 µs | 48 µs |
-| 64 | 524 µs | 267 µs | 161 µs | 96 µs | 56 µs |
-| 512 | 503 µs | 311 µs | 246 µs | 174 µs | 139 µs |
-| 4,096 | 1,142 µs | 942 µs | 821 µs | 768 µs | 742 µs |
+![Grouped GEMM latency vs. EP width](/blog/glm-5-2-gb300-ep/gemm-scaling.png)
 
 Under decode-shaped loads—up to 128 tokens per rank—scaling EP4 to EP64 shortens the latency by **9.4–10×**, still short of the 16× upper bound implied by width.
 
@@ -81,29 +76,9 @@ Every one of GLM-5.2's 75 MoE layers communicates twice: dispatch plus combine. 
 
 Like other I/O, one round trip contains a fixed term and a per-byte term. We call them α and β·bytes. Light decode loads mostly expose α; saturated loads expose bandwidth.
 
-**Small batch = 8 tokens/rank (α-dominated), measured with DeepEP V2:**
+![DeepEP V2 all-to-all overhead across EP widths](/blog/glm-5-2-gb300-ep/all-to-all.png)
 
-| EP width | Dispatch | Combine | Round trip per layer |
-| --- | --- | --- | --- |
-| 4 (1 tray) | 19.8 µs | 23.4 µs | 43.2 µs |
-| 8 (2 trays) | 20.4 µs | 27.7 µs | 48.1 µs |
-| 16 (4 trays) | 22.0 µs | 26.7 µs | 48.7 µs |
-| 32 (8 trays) | 23.6 µs | 27.9 µs | 51.4 µs |
-| 64 (16 trays) | 29.8 µs | 31.3 µs | 61.1 µs |
-
-**α stays nearly flat only through EP32.** EP4→EP32 grows the round trip by 19%; EP32→EP64 alone adds another 19%.
-
-**Saturated (β-dominated), measured at 4,096 tokens/rank, hidden 6144, FP8 out and BF16 back:**
-
-| EP width | Dispatch | Combine | Round trip per layer | Per-rank logical bandwidth (disp/comb) |
-| --- | --- | --- | --- | --- |
-| 4 (1 tray) | 147.2 µs | 253.7 µs | 400.9 µs | 796 / 850 GB/s |
-| 8 (2 trays) | 247.7 µs | 429.0 µs | 676.7 µs | 699 / 722 GB/s |
-| 16 (4 trays) | 310.4 µs | 534.2 µs | 844.6 µs | 673 / 705 GB/s |
-| 32 (8 trays) | 377.3 µs | 653.3 µs | 1,030.6 µs | 630 / 634 GB/s |
-| 64 (16 trays) | 428.3 µs | 779.5 µs | 1,207.8 µs | 556 / 548 GB/s |
-
-Scaling remains close to linear through EP32. At EP64, per-rank bandwidth falls another 12–14%.
+**α stays nearly flat only through EP32.** At 8 tokens/rank, EP4→EP32 grows the round trip by 19% (43.2→51.4 µs); EP32→EP64 alone adds another 19% (to 61.1 µs). Under saturated loads (4,096 tokens/rank, hidden 6144, FP8 dispatch and BF16 combine), scaling stays close to linear through EP32, then per-rank logical bandwidth falls another 12–14% at EP64.
 
 ### The MoE path: putting it together
 
@@ -164,11 +139,7 @@ One data-quality note: a reproducible TPOT regression appears whenever a decode 
 
 Since decode throughput does not improve past EP16, memory is the reason to go wide. GLM-5.2's MLA keeps the KV cache small: **52.7 KiB per token**, including FP8 latent KV and the sparse-attention indexer cache. A 70k-token agent session consumes approximately 3.8 GB of KV. Every extra GB freed on a GPU allows a larger batch and can raise total system throughput under long-context traffic.
 
-| | EP8 | EP16 | EP32 | EP64 |
-| --- | --- | --- | --- | --- |
-| Per-GPU weight residency (expert share + shared + attention/dense) | ~109 GB | ~64 GB | ~42 GB | ~30 GB |
-| Per-GPU KV budget (after ~10 GB runtime) | ~169 GB | ~214 GB | ~236 GB | ~248 GB |
-| Concurrent 70k sessions per GPU (computed) | ~45 | ~56 | ~62 | **~66 (+47% vs EP8)** |
+![Per-GPU HBM budget and KV cache headroom](/blog/glm-5-2-gb300-ep/kv-headroom.png)
 
 These session counts are capacity calculations using 3.8 GB per 70k-token context, not end-to-end measurements.
 
