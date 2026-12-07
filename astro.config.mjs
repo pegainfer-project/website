@@ -98,6 +98,10 @@ export default defineConfig({
 							link: '/blog/cuda-graph-launch-time/',
 						},
 						{
+							label: 'Is Wider EP Always Faster?',
+							link: '/blog/glm-5-2-gb300-ep/',
+						},
+						{
 							label: 'Weight Loading: From Safetensors to GPU',
 							link: '/blog/weight-loading/',
 						},

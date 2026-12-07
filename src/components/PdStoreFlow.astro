@@ -1,0 +1,207 @@
+---
+/**
+ * P/D disaggregation shown as two separate planes: the request/control handoff
+ * and the KV data path. Store-based shows the full 4-step loop including D
+ * write-back and next-turn prefill cache hit through Pegaflow.
+ */
+const ariaLabel =
+	'Comparison of transfer-based and store-based prefill-decode disaggregation. In transfer-based disaggregation, the router hands a request from prefill to decode and the prefill GPU sends KV directly to the decode GPU over a point-to-point path. In Pegainfer store-based disaggregation, prefill writes KV into Pegaflow (1), decode pulls it (2), decode writes generated KV back (3), and on the next turn prefill pulls the cached KV directly from Pegaflow (4).';
+---
+
+<figure class="pdf not-content" data-pd-flow role="img" aria-label={ariaLabel}>
+	<header class="figure-head">
+		<strong>Moving the KV cache from prefill to decode</strong>
+		<span>same NIXL-style request handoff · different KV data path</span>
+	</header>
+
+	<section class="mode transfer">
+		<div class="mode-head">
+			<div><b>Transfer-based</b><em>point-to-point GPU↔GPU KV movement</em></div>
+			<span class="mode-tag">mainstream</span>
+		</div>
+
+		<div class="direct-flow">
+			<div class="node p">
+				<span class="node-kicker">P worker</span>
+				<b>Prefill GPU</b>
+				<small>build KV</small>
+			</div>
+
+			<div class="link direct-link">
+				<span class="link-title">KV cache (direct GPU → GPU)</span>
+				<i class="arrow"></i>
+				<small>one transfer path per P<sub>i</sub> → D<sub>j</sub> pair</small>
+			</div>
+
+			<div class="node d">
+				<span class="node-kicker">D worker</span>
+				<b>Decode GPU</b>
+				<small>continue generation</small>
+			</div>
+		</div>
+	</section>
+
+	<section class="mode store">
+		<div class="mode-head">
+			<div><b>Store-based</b><em>shared RDMA KV namespace</em></div>
+			<span class="mode-tag accent">Pegainfer + Pegaflow</span>
+		</div>
+
+		<div class="store-flow">
+			<div class="node p">
+				<span class="node-kicker">P worker</span>
+				<b>Prefill</b>
+				<small>max_tokens=1</small>
+			</div>
+
+			<div class="link">
+				<span class="step-label"><b>1</b> write KV</span>
+				<i class="arrow"></i>
+			</div>
+
+			<div class="node hub">
+				<span class="node-kicker">global KV store</span>
+				<b>Pegaflow</b>
+				<small>RDMA · RAM · SSD</small>
+			</div>
+
+			<div class="link">
+				<span class="step-label"><b>2</b> pull KV</span>
+				<i class="arrow"></i>
+			</div>
+
+			<div class="node d">
+				<span class="node-kicker">D worker</span>
+				<b>Decode</b>
+				<small>generate tokens</small>
+			</div>
+		</div>
+
+		<div class="return-lanes" aria-hidden="true">
+			<div class="return-lane left">
+				<svg viewBox="0 0 240 30" preserveAspectRatio="none">
+					<path d="M 232 2 L 232 16 Q 232 22 226 22 L 16 22 Q 10 22 10 16 L 10 5" />
+					<polygon points="10,1 6,8 14,8" />
+				</svg>
+				<span class="step-label"><b>4</b> next turn: cache hit</span>
+			</div>
+			<div class="return-lane right">
+				<svg viewBox="0 0 240 30" preserveAspectRatio="none">
+					<path d="M 230 2 L 230 16 Q 230 22 224 22 L 14 22 Q 8 22 8 16 L 8 5" />
+					<polygon points="8,1 4,8 12,8" />
+				</svg>
+				<span class="step-label"><b>3</b> write generated KV back</span>
+			</div>
+		</div>
+	</section>
+
+	<footer class="control-note">
+		<span class="pill">control plane</span>
+		<span>Router sends <code>max_tokens=1</code> to P, then forwards <code>kv_transfer_params</code> to D in both designs.</span>
+	</footer>
+</figure>
+
+<style>
+	.pdf {
+		--p: #4c63e8;
+		--d: #d95c27;
+		--kv: #11866f;
+		margin: 1.5rem 0 2rem;
+		border: 1px solid var(--sl-color-hairline);
+		border-radius: 4px;
+		background: var(--sl-color-bg);
+		overflow: hidden;
+	}
+	:global(:root[data-theme='dark']) .pdf {
+		--p: #8b9cff;
+		--d: #ff9566;
+		--kv: #50d0b0;
+	}
+	.pdf, .pdf * { box-sizing: border-box; }
+	.pdf :where(header, section, div, p, footer) { margin: 0; }
+
+	.figure-head { padding: 0.85rem 1.05rem 0.75rem; border-bottom: 1px solid var(--sl-color-hairline); }
+	.figure-head strong { display: block; font-size: 0.9rem; color: var(--sl-color-gray-1); }
+	.figure-head span { display: block; margin-top: 0.15rem; font: 0.72rem var(--sl-font-mono); color: var(--sl-color-gray-3); }
+
+	.mode { padding: 0.95rem 1.05rem 1.1rem; }
+	.mode.store { border-top: 1px solid var(--sl-color-hairline); background: color-mix(in srgb, var(--kv) 3%, var(--sl-color-bg)); }
+	.mode-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.9rem; }
+	.mode-head b { font-size: 0.84rem; color: var(--sl-color-gray-1); margin-right: 0.5rem; }
+	.mode-head em { font: normal 0.68rem var(--sl-font-mono); color: var(--sl-color-gray-3); }
+	.mode-tag { padding: 0.18rem 0.48rem; border: 1px solid var(--sl-color-hairline); border-radius: 3px; font: 0.62rem var(--sl-font-mono); color: var(--sl-color-gray-3); white-space: nowrap; }
+	.mode-tag.accent { border-color: color-mix(in srgb, var(--kv) 45%, var(--sl-color-hairline)); color: var(--kv); background: color-mix(in srgb, var(--kv) 6%, transparent); }
+
+	.node {
+		display: flex; min-width: 0; min-height: 4.5rem;
+		flex-direction: column; align-items: center; justify-content: center;
+		padding: 0.55rem 0.5rem;
+		border: 1px solid var(--sl-color-hairline); border-radius: 4px;
+		background: var(--sl-color-bg); text-align: center;
+	}
+	.node-kicker { font: 0.58rem/1.1 var(--sl-font-mono); color: var(--sl-color-gray-3); text-transform: uppercase; letter-spacing: 0.04em; }
+	.node b { margin-top: 0.18rem; font: 700 0.78rem/1.2 var(--sl-font-mono); color: var(--sl-color-gray-1); }
+	.node small { margin-top: 0.16rem; font: 0.62rem/1.2 var(--sl-font-mono); color: var(--sl-color-gray-3); }
+	.node.p { border-top: 3px solid var(--p); }
+	.node.d { border-top: 3px solid var(--d); }
+	.node.hub { border: 1px solid color-mix(in srgb, var(--kv) 65%, var(--sl-color-hairline)); border-top: 3px solid var(--kv); background: color-mix(in srgb, var(--kv) 7%, var(--sl-color-bg)); }
+
+	.direct-flow { display: grid; grid-template-columns: minmax(6.5rem, 1fr) minmax(10rem, 1.9fr) minmax(6.5rem, 1fr); align-items: center; gap: 0.75rem; }
+	.store-flow { display: grid; grid-template-columns: minmax(5.5rem, 1fr) minmax(4.2rem, 0.85fr) minmax(7rem, 1.25fr) minmax(4.2rem, 0.85fr) minmax(5.5rem, 1fr); align-items: center; gap: 0.45rem; }
+
+	.link { display: flex; min-width: 0; flex-direction: column; align-items: center; gap: 0.3rem; font-family: var(--sl-font-mono); color: var(--sl-color-gray-2); text-align: center; }
+	.link-title { font-size: 0.68rem; font-weight: 600; color: var(--sl-color-gray-1); }
+	.link > small { font-size: 0.62rem; color: var(--sl-color-gray-3); }
+	.arrow { position: relative; display: block; width: 100%; height: 2px; background: var(--kv); }
+	.arrow::after { content: ''; position: absolute; right: -1px; top: -3.5px; border-left: 7px solid var(--kv); border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent; }
+	.direct-link .arrow { height: 2.5px; background: var(--d); }
+	.direct-link .arrow::after { border-left-color: var(--d); top: -3.25px; }
+
+	.step-label { display: inline-flex; align-items: center; gap: 0.28rem; font: 0.64rem/1.2 var(--sl-font-mono); color: var(--sl-color-gray-2); white-space: nowrap; }
+	.step-label b { display: inline-grid; place-items: center; width: 1.05rem; height: 1.05rem; border-radius: 50%; background: var(--kv); font-size: 0.58rem; color: var(--sl-color-bg); flex-shrink: 0; }
+
+	.return-lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; padding: 0 9%; margin-top: 0.25rem; }
+	.return-lane { display: flex; flex-direction: column; align-items: center; gap: 0.22rem; }
+	.return-lane svg { width: 100%; height: 28px; overflow: visible; }
+	.return-lane path { fill: none; stroke: var(--kv); stroke-width: 1.8; stroke-dasharray: 4 3; }
+	.return-lane polygon { fill: var(--kv); }
+	.return-lane.right path { stroke: var(--d); }
+	.return-lane.right polygon { fill: var(--d); }
+	.return-lane.right .step-label b { background: var(--d); }
+
+	.control-note {
+		display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap;
+		padding: 0.62rem 1.05rem; border-top: 1px solid var(--sl-color-hairline);
+		font: 0.66rem/1.45 var(--sl-font-mono); color: var(--sl-color-gray-3);
+	}
+	.control-note code { font-size: 0.64rem; color: var(--sl-color-gray-1); background: color-mix(in srgb, var(--sl-color-gray-5) 55%, transparent); padding: 0.06rem 0.28rem; border-radius: 3px; }
+	.pill { padding: 0.12rem 0.4rem; border: 1px solid var(--sl-color-hairline); border-radius: 3px; font-size: 0.58rem; color: var(--sl-color-gray-2); text-transform: uppercase; letter-spacing: 0.04em; }
+
+	.pdf.motion-ready.is-visible .arrow { background-image: linear-gradient(90deg, transparent 0 42%, color-mix(in srgb, white 75%, transparent) 50%, transparent 58%); background-size: 200% 100%; animation: pdf-flow 1.8s linear infinite; }
+	.pdf.motion-ready.is-visible .direct-link .arrow { animation-duration: 1.3s; }
+	@keyframes pdf-flow { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+	@media (max-width: 44rem) {
+		.mode { padding: 0.8rem 0.75rem 0.9rem; }
+		.direct-flow { grid-template-columns: minmax(4.8rem, 1fr) minmax(5rem, 1.3fr) minmax(4.8rem, 1fr); gap: 0.4rem; }
+		.store-flow { grid-template-columns: minmax(4.2rem, 1fr) minmax(2.5rem, 0.55fr) minmax(5.2rem, 1.2fr) minmax(2.5rem, 0.55fr) minmax(4.2rem, 1fr); gap: 0.25rem; }
+		.node { min-height: 4rem; padding: 0.35rem 0.25rem; }
+		.node-kicker { display: none; }
+		.node b { font-size: 0.68rem; }
+		.step-label { font-size: 0.56rem; }
+		.return-lanes { padding: 0 4%; gap: 0.5rem; }
+	}
+	@media (prefers-reduced-motion: reduce) { .pdf .arrow { animation: none !important; } }
+</style>
+
+<script>
+	if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		document.querySelectorAll<HTMLElement>('[data-pd-flow]').forEach((root) => {
+			root.classList.add('motion-ready');
+			const io = new IntersectionObserver((entries) => {
+				root.classList.toggle('is-visible', entries.some((entry) => entry.isIntersecting));
+			}, { threshold: 0.16 });
+			io.observe(root);
+		});
+	}
+</script>

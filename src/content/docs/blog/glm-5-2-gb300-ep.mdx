@@ -1,0 +1,230 @@
+---
+title: "Is Wider EP Always Faster? Benchmarking GLM-5.2 on GB300 NVL72"
+description: "Measured GLM-5.2 MoE decode on one GB300 NVL72 rack: per-GPU throughput peaks at EP16, while wider EP primarily buys HBM headroom for the KV cache."
+publishedDate: 2026-08-05
+authors:
+  - name: Jinyang Su
+    url: https://github.com/xiaguan
+---
+
+import EpScalingChart from '../../../components/EpScalingChart.astro';
+import ExpertPathChart from '../../../components/ExpertPathChart.astro';
+import SyncFreeDp from '../../../components/SyncFreeDp.astro';
+import PdStoreFlow from '../../../components/PdStoreFlow.astro';
+
+We deployed and benchmarked GLM-5.2 FP8 on one GB300 NVL72 rack with Pegainfer. The result reverses a common intuition about mixture-of-experts serving: wider expert parallelism keeps reducing expert compute, but it does not make end-to-end decode faster once communication and the rest of the token step take over.
+
+*Jinyang Su · August 5, 2026*
+
+## TL;DR
+
+- At full concurrency on a decode-shaped benchmark (input=1 / output=1024, native MTP), per-GPU throughput peaks in the middle of the width ladder at **EP16**, not at either end: greedy **1,657 tok/s** at a median time-per-output-token (TPOT) of **15.9 ms**, against 1,172 at EP4 and 1,328 at EP64. The same shape holds at temperature=1.
+- Both ends lose, for different reasons: wider, the per-layer all-to-all grows into the dominant expert-path term; narrower, each rank owns more experts and the same tokens split into smaller, less efficient expert GEMMs.
+- The ordering depends on load. At k=1 the widest configuration is the fastest; the sweet spot only wins at full load.
+- The optimal EP width is model-specific—expert count, expert bytes, and routing all matter. The conclusions here apply to GLM-5.2 FP8 only.
+- Wide EP's real prize is per-GPU memory: weight residency falls from ~109 to ~30 GB (EP8→EP64), buying a computed **~47% more 70k-context concurrency**.
+- The cost is coordination: each decode step runs 75 dispatch/combine pairs, every pair waits on the slowest rank, and wider EP increases both load-imbalance sensitivity and the failure blast radius. Extreme single-user TPS is better served by TP plus speculative decoding.
+
+## EP width: is wider better for GLM-5.2 decode?
+
+A MoE layer contains many structurally identical expert MLPs. When a token arrives, the router scores all routed experts and selects the top-k; only those experts run for that step. This lets total parameter count grow very large while each inference step activates only a small fraction of the model. The cost is that every step still has to read the selected experts' weights from HBM.
+
+First, the weight distribution of GLM-5.2 FP8:
+
+| Component | Size | Share |
+| --- | --- | --- |
+| Routed experts: 75 layers × 256 experts × 36 MiB (FP8) | ~675 GiB | ~97% |
+| Shared experts: 75 × 36 MiB | 2.6 GiB | under 1% |
+| Attention (MLA) + dense MLP + embedding | ~15 GiB | ~2% |
+
+The model has 78 transformer layers in total, 75 of them MoE. It uses hidden size 6144, MLA (multi-head latent attention), 256 routed experts with top-8 routing, and a native MTP speculative layer. The checkpoint is FP8 E4M3 with weights blocked in 128×128 tiles; one routed expert is 36 MiB.
+
+During decode, weights are read from HBM with very little compute per byte, so the bottleneck is the **read**, not the arithmetic. Assuming balanced routing, with a global batch of B tokens, each activating 8 of the 256 experts, the number of distinct experts hit per layer is:
+
+| Global batch B | Distinct experts hit per layer | Expert bytes read per step |
+| --- | --- | --- |
+| 1 | 8 | 25.5 GB |
+| 8 | ~57 | ~163 GB |
+| 32 | ~162 | ~460 GB |
+| 128 | ~251 (98%) | ~715 GB |
+
+**Expert parallelism trades communication for memory bandwidth.** Spread the experts across N GPUs and each GPU reads only a 256/N share. Activations are dispatched to the GPUs that own the selected experts and then combined back through all-to-all communication—NVLink on NVL72.
+
+The real question is therefore whether the saved HBM-read time outweighs the growing all-to-all cost.
+
+### NVL72: full-rack NVLink changes the trade-off
+
+One GB300 NVL72 rack has 18 compute trays, each with four Blackwell Ultra GPUs: 288 GB HBM, 152 SMs, and `sm_103`. All 72 GPUs share one NVLink domain.
+
+That topology makes wide all-to-all practical, but not free. Expert reads get faster as they are spread across more GPUs; all-to-all gets slower as it spans more ranks. Both sides have to be measured.
+
+### Expert compute speedup
+
+We first measured the expert portion: grouped GEMM. Within an EP group, an expert's weights are read once per decode step and reused by all tokens routed to it. In the ideal bandwidth-bound case, doubling EP width would halve the expert-weight read time.
+
+On one B300, we measured per-layer grouped-GEMM latency while sweeping the modeled EP width and tokens per rank. The microbenchmark uses the DeepGEMM masked kernel with NVFP4 weights and locked clocks. NVFP4 is half the bytes of the deployed FP8 checkpoint, so the absolute latency understates FP8 expert reads; the scaling trend across widths is the useful result.
+
+| Tokens per rank | EP4 | EP8 | EP16 | EP32 | EP64 |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 481 µs | 274 µs | 154 µs | 90 µs | 48 µs |
+| 64 | 524 µs | 267 µs | 161 µs | 96 µs | 56 µs |
+| 512 | 503 µs | 311 µs | 246 µs | 174 µs | 139 µs |
+| 4,096 | 1,142 µs | 942 µs | 821 µs | 768 µs | 742 µs |
+
+Under decode-shaped loads—up to 128 tokens per rank—scaling EP4 to EP64 shortens the latency by **9.4–10×**, still short of the 16× upper bound implied by width.
+
+The 4,096-token row is different: it improves only ~1.5× because the kernel is already compute-bound. With equal tokens per rank, EP cannot make arithmetic itself faster. Normal decode generally lands in the lower-token, bandwidth-sensitive part of the table.
+
+### Measuring all-to-all overhead
+
+Every one of GLM-5.2's 75 MoE layers communicates twice: dispatch plus combine. One decode step therefore makes 75 round trips, or 150 collective operations.
+
+Like other I/O, one round trip contains a fixed term and a per-byte term. We call them α and β·bytes. Light decode loads mostly expose α; saturated loads expose bandwidth.
+
+**Small batch = 8 tokens/rank (α-dominated), measured with DeepEP V2:**
+
+| EP width | Dispatch | Combine | Round trip per layer |
+| --- | --- | --- | --- |
+| 4 (1 tray) | 19.8 µs | 23.4 µs | 43.2 µs |
+| 8 (2 trays) | 20.4 µs | 27.7 µs | 48.1 µs |
+| 16 (4 trays) | 22.0 µs | 26.7 µs | 48.7 µs |
+| 32 (8 trays) | 23.6 µs | 27.9 µs | 51.4 µs |
+| 64 (16 trays) | 29.8 µs | 31.3 µs | 61.1 µs |
+
+**α stays nearly flat only through EP32.** EP4→EP32 grows the round trip by 19%; EP32→EP64 alone adds another 19%.
+
+**Saturated (β-dominated), measured at 4,096 tokens/rank, hidden 6144, FP8 out and BF16 back:**
+
+| EP width | Dispatch | Combine | Round trip per layer | Per-rank logical bandwidth (disp/comb) |
+| --- | --- | --- | --- | --- |
+| 4 (1 tray) | 147.2 µs | 253.7 µs | 400.9 µs | 796 / 850 GB/s |
+| 8 (2 trays) | 247.7 µs | 429.0 µs | 676.7 µs | 699 / 722 GB/s |
+| 16 (4 trays) | 310.4 µs | 534.2 µs | 844.6 µs | 673 / 705 GB/s |
+| 32 (8 trays) | 377.3 µs | 653.3 µs | 1,030.6 µs | 630 / 634 GB/s |
+| 64 (16 trays) | 428.3 µs | 779.5 µs | 1,207.8 µs | 556 / 548 GB/s |
+
+Scaling remains close to linear through EP32. At EP64, per-rank bandwidth falls another 12–14%.
+
+### The MoE path: putting it together
+
+For decode loads of 8–64 tokens per GPU, the expert path is grouped GEMM plus all-to-all. The ranges below come from the matching 8/16/32/64-token rows, so each column can be added directly. Values are µs per layer.
+
+| | EP4 | EP8 | EP16 | EP32 | EP64 |
+| --- | --- | --- | --- | --- | --- |
+| GEMM | 408–524 | 262–294 | 154–161 | 90–96 | 47–56 |
+| All-to-all | 43–47 | 48–56 | 49–58 | 51–63 | 61–81 |
+| Expert path per layer | 452–571 | 313–342 | 204–219 | 141–159 | 108–137 |
+| vs EP4 | 1× | 1.3–1.8× | 2.2–2.6× | 3.2–3.7× | **4.2×** |
+
+<ExpertPathChart />
+
+GEMM alone improves by 9.4–10×; after adding all-to-all, only 4.2× remains. At EP64 the all-to-all, 61–81 µs, now costs more than the GEMM, 47–56 µs. Wider EP is mostly shrinking the smaller term.
+
+### The optimal EP width is model-dependent
+
+At the microbenchmark level, the expert path still gets shorter as EP widens. End to end, however, faster expert layers stop translating into faster token steps.
+
+[Perplexity's analysis of Qwen3-235B](https://research.perplexity.ai/articles/hosting-qwen-on-blackwell) stops decode at EP16. For that 128-expert model, EP32's marginal gain was too small, so they kept eight experts per GPU. GLM-5.2 has 256 experts; that same eight-experts-per-GPU rule would suggest EP32. The end-to-end measurements below show why even that rule does not hold for throughput here: beyond roughly EP16, width is a memory decision.
+
+**Parallelism recipes cannot be copied across models.** Expert count, activation volume, routing, and kernel efficiency all change the crossover. These results apply to GLM-5.2 FP8.
+
+### Measured in Pegainfer: throughput peaks at EP16
+
+We used Pegainfer with GLM-5.2's native MTP, drafting two tokens with 32 decode slots per rank, on a random dataset with input=1 / output=1024. This deliberately decode-shaped workload isolates generation efficiency. All five widths below come from the same binary, so the curves are directly comparable.
+
+<EpScalingChart />
+
+Greedy per-GPU tok/s across the full width ladder. The k=24 bucket is excluded; the data-quality note below explains why.
+
+| k (per GPU) | EP4 | EP8 | EP16 | EP32 | EP64 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 83.3 | 87.2 | 95.8 | 89.3 | **96.8** |
+| 4 | 234.8 | 288.6 | **335.5** | 298.4 | 324.0 |
+| 8 | 400.4 | 485.8 | **597.8** | 552.6 | 546.8 |
+| 16 | 710.4 | 938.3 | **1,068.7** | 953.3 | 953.5 |
+| 32 | 1,171.9 | 1,455.9 | **1,657.5** | 1,373.0 | 1,327.9 |
+
+**There is a sweet spot at EP16, and it is not at either end.** At full load EP16 leads EP8 by 14%, EP32 by 21%, EP64 by 25%, and EP4 by 41%, while also posting the lowest TPOT (15.9 ms vs 18.1 / 19.0 / 20.5 / 23.1).
+
+The two ends lose for different reasons. Widening past EP16 grows all-to-all until it dominates the expert path. Narrowing below EP16 has almost no cross-node all-to-all at all, yet still loses: each rank owns twice as many experts (64 per rank at EP4), so the same token count splits into more and smaller expert GEMMs and kernel efficiency drops. At k=1, where all-to-all is close to zero, the ordering 83.3 < 87.2 < 95.8 isolates that GEMM effect on its own.
+
+**The ordering is load-dependent.** At k=1 the widest configuration is fastest (EP64, 96.8 tok/s, TPOT 9.9 ms); at full load the sweet spot is. Any "wider is lower latency" claim has to name its concurrency.
+
+At temperature=1 the same shape holds with a shallower wide end: 821.3 / 1,039.9 / **1,173.4** / 1,010.3 / 1,020.7 tok/s per GPU across EP4→EP64.
+
+Sampling matters too. At EP32 k=32, greedy decoding is 36% faster than temperature=1 because native MTP acceptance is higher. The best draft length also changes with temperature: at temperature=1, drafting one token beats two at EP64 full load (1,053 vs 1,021 tok/s per GPU); under greedy decoding, drafting two keeps a 14% lead. A headline number is meaningful only with its sampling recipe attached.
+
+The microbenchmarks explain the wide side of the shape. Each doubling halves a shrinking GEMM term while per-layer all-to-all grows: 49–58 → 51–63 → 61–81 µs over EP16/32/64. At EP64, communication is the larger expert-path term. Meanwhile attention, MTP drafting, sampling, and scheduling do not shrink with EP width, and all 150 collective operations are gated on the slowest participating rank.
+
+The narrow side is a kernel-efficiency limit rather than a communication one. The grouped-GEMM sweep above measures a fixed number of tokens per rank, so it holds experts-per-rank constant and cannot show this: at a fixed per-GPU concurrency, halving the width doubles the experts each rank must serve, and the rank's tokens are divided across twice as many masked GEMM groups. Fewer rows per group is exactly where the kernel is weakest, so EP4 gives up more to fragmentation than it saves on communication.
+
+One data-quality note: a reproducible TPOT regression appears whenever a decode step lands on exactly 72 rows—drafting two at k=24 under both temperatures. Three slot/draft configurations isolate it to an engine bucket-shape bug, not an EP property, so that point is excluded. The width ladder is coarse by construction: 256 experts must divide evenly, so the available topologies are EP4/8/16/32/64. There is no EP48.
+
+### Wider EP leaves more memory for the KV cache
+
+Since decode throughput does not improve past EP16, memory is the reason to go wide. GLM-5.2's MLA keeps the KV cache small: **52.7 KiB per token**, including FP8 latent KV and the sparse-attention indexer cache. A 70k-token agent session consumes approximately 3.8 GB of KV. Every extra GB freed on a GPU allows a larger batch and can raise total system throughput under long-context traffic.
+
+| | EP8 | EP16 | EP32 | EP64 |
+| --- | --- | --- | --- | --- |
+| Per-GPU weight residency (expert share + shared + attention/dense) | ~109 GB | ~64 GB | ~42 GB | ~30 GB |
+| Per-GPU KV budget (after ~10 GB runtime) | ~169 GB | ~214 GB | ~236 GB | ~248 GB |
+| Concurrent 70k sessions per GPU (computed) | ~45 | ~56 | ~62 | **~66 (+47% vs EP8)** |
+
+These session counts are capacity calculations using 3.8 GB per 70k-token context, not end-to-end measurements.
+
+For agent traffic, per-GPU concurrency is therefore likely to hit KV capacity before expert compute. GLM-5.2 also uses sparse attention (DSA), so in principle a request needs only about 2K tokens of active context on the GPU; older context can be offloaded to CPU memory and swapped back dynamically, trading some latency for greater concurrency.
+
+### The dark side of wide EP
+
+Wide EP has to absorb every kind of imbalance. Each layer's dispatch/combine waits for the slowest rank, and one decode step repeats that 75 times. Whether every DP rank arrives on time, and whether load across experts is balanced, both feed straight into overall efficiency. With a straggler, wider EP suffers more.
+
+The failure blast radius grows with width too. A GPU or an NVLink can fail at any moment; at EP32 that takes 32 GPUs to zero SLA at once.
+
+EP also does not suit deployments chasing extreme single-user TPS. For 300 or 400 tok/s to one user, TP combined with speculative decoding is the better tool.
+
+## Pegainfer engine architecture
+
+### No coordinator: DP ranks do not synchronize
+
+Adding wide-EP support surfaced an architectural problem: the communication now crosses machines, so it can no longer ride on in-memory lock-free queues. Reaching for zmq would double the system's complexity and erode much of the reason to write it in Rust.
+
+vLLM v1's answer for MoE models is a full wave protocol. Forwards must be aligned—the [official docs](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html) state that expert layers are "required to synchronize during every forward pass." Before each forward, a cross-DP all-reduce aligns batch shapes: `num_tokens` padded to the maximum, cudagraph modes taking the minimum. Ranks with no work run a one-token dummy forward to keep the collective alive. Every 32 steps another global all-reduce confirms that all workers have stopped, and a dedicated coordinator process broadcasts wave start and stop.
+
+It is worth asking what is actually being synchronized, and whether all of it is necessary. Scheduling dummy runs presumes that some workers go idle and drop out of the all-to-all; skipping them in certain scenarios then pins the hope on a central node keeping every DP rank in cadence.
+
+But what if workers are never idle in the first place? Even with no work, a worker can run a dummy forward on its own initiative and enter the all-to-all—and the all-to-all then keeps every worker in the same cadence for free.
+
+So no form of DP synchronization is needed. Pegainfer has no coordinator: workers are never permitted to idle, and the all-to-all does the synchronizing itself. Each DP rank is a complete, autonomous engine with its own scheduler, KV pool, and HTTP endpoint, and its step loop runs at full speed unconditionally. One piece of cross-rank runtime coupling remains: the fixed-cadence chain of DeepEP collectives, 75 layers of dispatch/combine plus N MTP forwards per step. Ranks with no work run a deterministically constructed padding batch so they still enter the collectives.
+
+To be fair, vLLM's coordination buys generality: one engine, many models, DP with or without EP, and idle engines that truly idle.
+
+No step signals, no waves, no central process. Batch shapes need no global negotiation either: graph bucket selection is per-rank, and collective buffers are conservatively bounded to the protocol maximum. DeepEP requires the ranks to be in step, never the buckets to be identical.
+
+<SyncFreeDp />
+
+### Pegainfer P/D: unified KV cache and P/D disaggregation
+
+The essence of P/D disaggregation is to keep the D nodes at a 100% hit rate and run no prefill compute on them at all.
+
+Mainstream P/D implementations in today's engines are transfer-based: direct GPU-to-GPU movement.
+
+Pegainfer took the other path, store-based, with Pegaflow providing an RDMA-backed global storage service (for background, see [vLLM's Pegaflow post](https://vllm.ai/blog/2026-05-18-pegaflow)). The P node processes the request with `max_tokens=1`, then writes the KV cache into Pegaflow. The router forwards the request to D, and D pulls the KV cache from Pegaflow.
+
+After D finishes generating, it writes its KV cache back into Pegaflow as well, so in multi-turn traffic the next turn's prefill node can pull the output KV cache instead of recomputing it.
+
+That leaves one system to maintain rather than a mesh. Pegaflow already handles h2d, d2h, SSD, RDMA, P/D disaggregation, and redundancy management, and it will take on some weight storage in the future. The related complexity lives in one place.
+
+<PdStoreFlow />
+
+One deliberate compatibility choice: the router-facing contract is the same two-hop `kv_transfer_params` flow as the [vLLM NIXL connector](https://docs.vllm.ai/en/stable/features/nixl_connector_usage/) — the router sends the request to P with `max_tokens=1` and `do_remote_decode: true`, then forwards P's returned handoff envelope verbatim to D. **Any NIXL-aware router drives Pegainfer P/D unchanged**; we validated the full flow, streaming included, with a ~150-line stdlib Python proxy under benchmark load. Credit to the vLLM ecosystem here: the protocol shape is theirs, and inheriting it means P/D routers — and the operational knowledge around them — transfer across engines instead of being rebuilt per engine.
+
+## Reproduction notes
+
+- **E2E:** Pegainfer binary `57ee51f7` (SHA-256 prefix `2fe1b0173019e01c`), NCCL 2.30.7, `GLM52_DECODE_SLOTS=32`, `GLM52_MTP_DRAFTS=2`, and `EP_DISABLE_GIN=1`.
+- **Workload:** `vllm-bench`, random input=1/output=1024, `--ignore-eos`; temperature is stated per result. Full-load E2E comparisons use the same binary and workload across EP16/32/64.
+- **All-to-all:** DeepEP V2 commit `60d4403`, hidden 6144, 256 experts, top-8, FP8 dispatch and BF16 combine, clocks locked at 1965 MHz. Each point is the best p50 kernel total across the tested SM counts.
+- **Hardware:** one GB300 NVL72 NVLink domain. EP16, EP32, and EP64 span 4, 8, and 16 compute trays respectively.
+
+---
+
+Thanks to Perplexity for [Hosting Qwen on Blackwell](https://research.perplexity.ai/articles/hosting-qwen-on-blackwell), and to the vLLM community for the [NIXL connector protocol](https://docs.vllm.ai/en/stable/features/nixl_connector_usage/) our P/D router contract follows.

@@ -1,0 +1,391 @@
+---
+/**
+ * Expert-path decomposition for GLM-5.2 decode loads (8–64 tokens/rank).
+ *
+ * Grouped GEMM falls and all-to-all rises with EP width, so the two are drawn
+ * as opposing bands on a log axis and the crossing point is computed from the
+ * midlines rather than hardcoded. Final values render without JavaScript.
+ */
+const rows = [
+	{ ep: 'EP4', gemm: [408, 524], a2a: [43, 47], total: '452–571', vs: '1×' },
+	{ ep: 'EP8', gemm: [262, 294], a2a: [48, 56], total: '313–342', vs: '1.3–1.8×' },
+	{ ep: 'EP16', gemm: [154, 161], a2a: [49, 58], total: '204–219', vs: '2.2–2.6×' },
+	{ ep: 'EP32', gemm: [90, 96], a2a: [51, 63], total: '141–159', vs: '3.2–3.7×' },
+	{ ep: 'EP64', gemm: [47, 56], a2a: [61, 81], total: '108–137', vs: '4.2×' },
+];
+
+const W = 720;
+const H = 300;
+const left = 54;
+const right = 92;
+const top = 26;
+const bottom = 46;
+const chartW = W - left - right;
+const chartH = H - top - bottom;
+const loY = 32;
+const hiY = 640;
+const ticks = [32, 64, 128, 256, 512];
+
+const x = (i: number) => left + (i * chartW) / (rows.length - 1);
+const y = (v: number) =>
+	top + chartH * (1 - (Math.log(v) - Math.log(loY)) / (Math.log(hiY) - Math.log(loY)));
+const mid = (r: [number, number] | number[]) => (r[0] + r[1]) / 2;
+
+/** Band outline: upper edge left→right, then lower edge back. */
+const band = (key: 'gemm' | 'a2a') => {
+	const hi = rows.map((r, i) => `${x(i)},${y(r[key][1])}`);
+	const lo = rows.map((r, i) => `${x(i)},${y(r[key][0])}`).reverse();
+	return [...hi, ...lo].join(' ');
+};
+const line = (key: 'gemm' | 'a2a') => rows.map((r, i) => `${x(i)},${y(mid(r[key]))}`).join(' ');
+
+/** First segment where the all-to-all midline rises above the GEMM midline. */
+let cross: { x: number; y: number } | null = null;
+for (let i = 0; i < rows.length - 1; i++) {
+	const g0 = mid(rows[i].gemm);
+	const g1 = mid(rows[i + 1].gemm);
+	const a0 = mid(rows[i].a2a);
+	const a1 = mid(rows[i + 1].a2a);
+	if (g0 > a0 && g1 < a1) {
+		const t = (g0 - a0) / (g0 - a0 + (a1 - g1));
+		cross = {
+			x: x(i) + t * (x(i + 1) - x(i)),
+			y: y(g0) + t * (y(g1) - y(g0)),
+		};
+		break;
+	}
+}
+
+const last = rows.length - 1;
+const ariaLabel =
+	'Per-layer expert path at decode loads, log scale. Grouped GEMM falls from 408 to 524 microseconds at EP4 down to 47 to 56 at EP64, while all-to-all rises from 43 to 47 up to 61 to 81 microseconds. The two cross between EP32 and EP64, after which communication is the larger term.';
+---
+
+<figure class="epc not-content" data-expert-path role="img" aria-label={ariaLabel}>
+	<header>
+		<div>
+			<strong>One MoE layer at decode load</strong>
+			<span>µs per layer · log scale</span>
+		</div>
+		<div class="legend" aria-hidden="true">
+			<span><i class="gemm"></i>GEMM</span>
+			<span><i class="a2a"></i>all-to-all</span>
+		</div>
+	</header>
+
+	<div class="plot">
+		<svg viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
+			{ticks.map((t) => (
+				<g class="y-tick">
+					<line x1={left} x2={left + chartW} y1={y(t)} y2={y(t)} />
+					<text x={left - 9} y={y(t) + 4}>{t}</text>
+				</g>
+			))}
+			{rows.map((r, i) => (
+				<g class="x-tick">
+					<line x1={x(i)} x2={x(i)} y1={top} y2={top + chartH} />
+					<text x={x(i)} y={H - 16}>{r.ep}</text>
+				</g>
+			))}
+			<text class="unit" x={left} y={14}>µs</text>
+
+			<g class="area gemm">
+				<polygon points={band('gemm')} />
+				<polyline points={line('gemm')} pathLength="1" />
+			</g>
+			<g class="area a2a">
+				<polygon points={band('a2a')} />
+				<polyline points={line('a2a')} pathLength="1" />
+			</g>
+
+			{rows.map((r, i) => (
+				<g class="dots" style={`--d:${i * 80}ms`}>
+					<circle class="gemm" cx={x(i)} cy={y(mid(r.gemm))} r="4" />
+					<circle class="a2a" cx={x(i)} cy={y(mid(r.a2a))} r="4" />
+				</g>
+			))}
+
+			{cross && (
+				<g class="cross">
+					<line x1={cross.x} x2={cross.x} y1={top + 6} y2={top + chartH} />
+					<circle cx={cross.x} cy={cross.y} r="5" />
+					<text x={cross.x - 8} y={top + 2}>crossover</text>
+				</g>
+			)}
+
+			<g class="end-labels">
+				<text class="gemm" x={x(last) + 12} y={y(mid(rows[last].gemm)) + 4}>47–56</text>
+				<text class="a2a" x={x(last) + 12} y={y(mid(rows[last].a2a)) + 4}>61–81</text>
+			</g>
+		</svg>
+	</div>
+
+	<div class="notes">
+		<div class="note" style="--d:0ms">
+			<b>9.4–10×</b>
+			<span>GEMM alone</span>
+		</div>
+		<div class="note" style="--d:110ms">
+			<b>4.2×</b>
+			<span>expert path</span>
+		</div>
+		<div class="note alert" style="--d:220ms">
+			<b>+19%</b>
+			<span>all-to-all, EP32 → EP64</span>
+		</div>
+	</div>
+
+	<figcaption>
+		Wider EP keeps shrinking the expert GEMM, but past the crossing it is shrinking the
+		smaller of the two terms while growing the larger one.
+	</figcaption>
+</figure>
+
+<style>
+	.epc {
+		--gemm: #526cfe;
+		--a2a: #e64a1d;
+		margin: 1.5rem 0 2rem;
+		border: 1px solid var(--sl-color-hairline);
+		background: var(--sl-color-bg);
+	}
+	:global(:root[data-theme='dark']) .epc {
+		--gemm: #8b9cff;
+		--a2a: #ff8a55;
+	}
+	.epc,
+	.epc * { box-sizing: border-box; }
+	.epc header,
+	.epc header div,
+	.epc header strong,
+	.epc header span,
+	.epc .legend,
+	.epc .plot,
+	.epc svg,
+	.epc .notes,
+	.epc .note,
+	.epc figcaption { margin: 0; }
+
+	.epc header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 0.875rem 1rem 0.75rem;
+		border-bottom: 1px solid var(--sl-color-hairline);
+	}
+	.epc header strong {
+		display: block;
+		font-size: 0.875rem;
+		color: var(--sl-color-gray-1);
+	}
+	.epc header > div:first-child > span {
+		display: block;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--sl-color-gray-3);
+		margin-top: 0.15rem;
+	}
+	.legend {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem 0.85rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--sl-color-gray-2);
+	}
+	.legend span { display: inline-flex; align-items: center; gap: 0.35rem; }
+	.legend i {
+		display: inline-block;
+		flex: 0 0 auto;
+		width: 1.25rem;
+		height: 3px;
+		border-radius: 1px;
+	}
+	.legend i.gemm { background: var(--gemm); }
+	.legend i.a2a { background: var(--a2a); }
+
+	.plot { padding: 0.7rem 0.75rem 0.1rem; }
+	.plot svg {
+		display: block;
+		width: 100%;
+		height: auto;
+		overflow: visible;
+	}
+	.y-tick line,
+	.x-tick line {
+		stroke: var(--sl-color-hairline);
+		stroke-width: 1;
+	}
+	.x-tick line { stroke-dasharray: 2 6; }
+	.y-tick text,
+	.x-tick text,
+	.unit,
+	.cross text,
+	.end-labels text {
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+		fill: var(--sl-color-gray-3);
+	}
+	.y-tick text { text-anchor: end; }
+	.x-tick text { text-anchor: middle; }
+	.unit { font-size: 10px; }
+
+	.area polygon {
+		stroke: none;
+		fill: currentColor;
+		opacity: 0.16;
+	}
+	.area polyline {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 3.5;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	.area.gemm { color: var(--gemm); }
+	.area.a2a { color: var(--a2a); }
+
+	.dots circle {
+		fill: var(--sl-color-bg);
+		stroke-width: 2.5;
+	}
+	.dots circle.gemm { stroke: var(--gemm); }
+	.dots circle.a2a { stroke: var(--a2a); }
+
+	.cross line {
+		stroke: var(--sl-color-gray-4);
+		stroke-width: 1;
+		stroke-dasharray: 3 4;
+	}
+	.cross circle {
+		fill: none;
+		stroke: var(--a2a);
+		stroke-width: 2;
+	}
+	.cross text {
+		fill: var(--a2a);
+		font-size: 10px;
+		text-anchor: end;
+	}
+	.end-labels text {
+		font-weight: 700;
+		text-anchor: start;
+	}
+	.end-labels .gemm { fill: var(--gemm); }
+	.end-labels .a2a { fill: var(--a2a); }
+
+	.notes {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 1px;
+		padding: 0;
+		border-top: 1px solid var(--sl-color-hairline);
+		background: var(--sl-color-hairline);
+	}
+	.note {
+		padding: 0.6rem 1rem;
+		background: var(--sl-color-bg-sidebar);
+		font-family: var(--sl-font-mono);
+	}
+	.note b {
+		display: block;
+		font-size: 0.9375rem;
+		color: var(--sl-color-gray-1);
+	}
+	.note.alert b { color: var(--a2a); }
+	.note span {
+		display: block;
+		margin-top: 0.15rem;
+		font-size: 0.625rem;
+		line-height: 1.4;
+		color: var(--sl-color-gray-3);
+	}
+
+	.epc figcaption {
+		padding: 0.65rem 1rem;
+		border-top: 1px solid var(--sl-color-hairline);
+		font-size: 0.75rem;
+		line-height: 1.55;
+		color: var(--sl-color-gray-3);
+	}
+
+	/* JS adds .motion-ready, so the static frame is the finished chart. */
+	.epc.motion-ready .area polyline {
+		stroke-dasharray: 1;
+		stroke-dashoffset: 1;
+	}
+	.epc.motion-ready .area polygon,
+	.epc.motion-ready .cross,
+	.epc.motion-ready .end-labels { opacity: 0; }
+	.epc.motion-ready .dots circle,
+	.epc.motion-ready .cross circle {
+		transform-box: fill-box;
+		transform-origin: center;
+		transform: scale(0);
+	}
+	.epc.motion-ready .note {
+		opacity: 0;
+		transform: translateY(0.3rem);
+	}
+
+	.epc.motion-ready.is-visible .area polyline {
+		stroke-dashoffset: 0;
+		transition: stroke-dashoffset 0.65s cubic-bezier(.3,.7,.3,1);
+	}
+	.epc.motion-ready.is-visible .area polygon {
+		opacity: 0.18;
+		transition: opacity 0.45s ease 0.18s;
+	}
+	.epc.motion-ready.is-visible .dots circle {
+		transform: scale(1);
+		transition: transform 0.2s ease-out calc(0.08s + var(--d) * 0.6);
+	}
+	.epc.motion-ready.is-visible .cross {
+		opacity: 1;
+		transition: opacity 0.3s ease 0.55s;
+	}
+	.epc.motion-ready.is-visible .cross circle {
+		transform: scale(1);
+		animation: epc-pulse 1.4s ease-out 0.7s 2;
+	}
+	.epc.motion-ready.is-visible .end-labels {
+		opacity: 1;
+		transition: opacity 0.3s ease 0.6s;
+	}
+	.epc.motion-ready.is-visible .note {
+		opacity: 1;
+		transform: translateY(0);
+		transition:
+			opacity 0.3s ease calc(0.45s + var(--d) * 0.7),
+			transform 0.3s ease calc(0.45s + var(--d) * 0.7);
+	}
+	@keyframes epc-pulse {
+		0% { transform: scale(1); }
+		35% { transform: scale(1.9); opacity: 0.35; }
+		70% { transform: scale(1); opacity: 1; }
+	}
+
+	@media (max-width: 38rem) {
+		.epc header { flex-direction: column; gap: 0.5rem; }
+		.notes { grid-template-columns: 1fr; }
+		.plot { padding-inline: 0.25rem; }
+	}
+</style>
+
+<script>
+	if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		document.querySelectorAll<HTMLElement>('[data-expert-path]').forEach((root) => {
+			root.classList.add('motion-ready');
+			const io = new IntersectionObserver(
+				(entries) => {
+					if (!entries.some((e) => e.isIntersecting)) return;
+					root.classList.add('is-visible');
+					io.disconnect();
+				},
+				{ threshold: 0.3 },
+			);
+			io.observe(root);
+		});
+	}
+</script>

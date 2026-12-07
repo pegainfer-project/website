@@ -1,0 +1,374 @@
+---
+/**
+ * GLM-5.2 greedy decode throughput on GB300 NVL72: five EP widths across the
+ * concurrency ladder, all same-binary so the curves are directly comparable.
+ *
+ * Values are the report's five-width grid. The ladder is fixed because 256
+ * experts must divide evenly, so 4/8/16/32/64 are the only widths and there is
+ * no EP48. Final values render without JavaScript; motion is added on scroll.
+ */
+const ks = [1, 4, 8, 16, 32];
+const series = [
+	{ ep: 'EP4', cls: 'ep4', values: [83.3, 234.8, 400.4, 710.4, 1171.9], label: '1,172' },
+	{ ep: 'EP8', cls: 'ep8', values: [87.2, 288.6, 485.8, 938.3, 1455.9], label: '1,456' },
+	{ ep: 'EP16', cls: 'ep16', values: [95.8, 335.5, 597.8, 1068.7, 1657.5], label: '1,657', peak: true },
+	{ ep: 'EP32', cls: 'ep32', values: [89.3, 298.4, 552.6, 953.3, 1373.0], label: '1,373' },
+	{ ep: 'EP64', cls: 'ep64', values: [96.8, 324.0, 546.8, 953.5, 1327.9], label: '1,328' },
+];
+/** TPOT p50 at full load, ms. EP16 is lowest as well as fastest. */
+const tpot = [
+	{ ep: 'EP4', v: 23.1, label: '23.1' },
+	{ ep: 'EP8', v: 18.1, label: '18.1' },
+	{ ep: 'EP16', v: 15.9, label: '15.9', best: true },
+	{ ep: 'EP32', v: 19.0, label: '19.0' },
+	{ ep: 'EP64', v: 20.5, label: '20.5' },
+];
+
+const W = 720;
+const H = 360;
+const left = 60;
+const right = 108;
+const top = 30;
+const bottom = 50;
+const chartW = W - left - right;
+const chartH = H - top - bottom;
+const yMax = 1800;
+const tpotMax = 36;
+const last = ks.length - 1;
+const x = (i: number) => left + (i * chartW) / last;
+const y = (v: number) => top + chartH * (1 - v / yMax);
+const pts = (vals: number[]) => vals.map((v, i) => `${x(i)},${y(v)}`).join(' ');
+const yTicks = [0, 450, 900, 1350, 1800];
+
+/**
+ * EP32 and EP64 end ~45 tok/s apart, which is closer than one line of type.
+ * Push overlapping end labels apart so every curve stays readable.
+ */
+const MIN_GAP = 17;
+const endY = (() => {
+	const sorted = series.map((s, i) => ({ i, y: y(s.values[last]) })).sort((a, b) => a.y - b.y);
+	for (let j = 1; j < sorted.length; j++) {
+		if (sorted[j].y - sorted[j - 1].y < MIN_GAP) sorted[j].y = sorted[j - 1].y + MIN_GAP;
+	}
+	const out: number[] = [];
+	sorted.forEach((o) => (out[o.i] = o.y));
+	return out;
+})();
+
+const ariaLabel =
+	'Per-GPU greedy decode throughput against concurrency for five expert-parallel widths. Every width rises with concurrency. At full load, k=32, the order is EP16 fastest at 1,657 tokens per second per GPU, then EP8 at 1,456, EP32 at 1,373, EP64 at 1,328 and EP4 slowest at 1,172, so throughput peaks at EP16 and falls at both ends. At k=1 the order inverts and EP64 leads at 96.8. EP16 also posts the lowest TPOT at 15.9 ms.';
+---
+
+<figure class="esc not-content" data-ep-scaling role="img" aria-label={ariaLabel}>
+	<header>
+		<div>
+			<strong>Greedy decode throughput per GPU</strong>
+			<span>same binary · (32 slots, 2 drafts) · tok/s per GPU</span>
+		</div>
+		<div class="legend" aria-hidden="true">
+			{series.map((s) => (
+				<span class:list={[s.cls, { on: s.peak }]}><i></i>{s.ep}</span>
+			))}
+		</div>
+	</header>
+
+	<div class="plot">
+		<svg viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
+			{yTicks.map((t) => (
+				<g class="y-tick">
+					<line x1={left} x2={left + chartW} y1={y(t)} y2={y(t)} />
+					<text x={left - 10} y={y(t) + 4}>{t.toLocaleString()}</text>
+				</g>
+			))}
+			{ks.map((k, i) => (
+				<g class="x-tick">
+					<line x1={x(i)} x2={x(i)} y1={top} y2={top + chartH} />
+					<text x={x(i)} y={H - 20}>{k}</text>
+				</g>
+			))}
+			<text class="axis" x={left + chartW / 2} y={H - 4}>concurrent requests per GPU (k)</text>
+			<text class="unit" x={left} y={16}>tok/s</text>
+
+			{series.map((s, si) => (
+				<g class:list={['series', s.cls, { peak: s.peak }]}>
+					<polyline points={pts(s.values)} pathLength="1" />
+					{s.values.map((v, i) => (
+						<g class="pt" style={`--d:${i * 80 + si * 40}ms`}>
+							<circle cx={x(i)} cy={y(v)} r={s.peak ? 5 : 4} />
+						</g>
+					))}
+					<path
+						class="leader"
+						d={`M${x(last) + 3},${y(s.values[last])} L${x(last) + 8},${endY[si]}`}
+					/>
+					<text class="end" x={x(last) + 11} y={endY[si] + 4}>
+						{s.ep} {s.label}
+					</text>
+				</g>
+			))}
+		</svg>
+	</div>
+
+	<div class="strip">
+		<div class="strip-title">
+			<strong>TPOT p50 at k=32</strong>
+			<span>lower is better · ms</span>
+		</div>
+		{tpot.map((r, i) => (
+			<div class:list={['row', { best: r.best }]} style={`--d:${i * 90}ms`}>
+				<span class="ep">{r.ep}</span>
+				<div class="track"><i style={`--w:${(r.v / tpotMax) * 100}%`}></i></div>
+				<strong>{r.label}</strong>
+			</div>
+		))}
+	</div>
+
+	<figcaption>
+		Throughput peaks at EP16 and falls at both ends. Narrower, each rank owns more experts and
+		the same tokens split into smaller, less efficient expert GEMMs; wider, all-to-all grows
+		until it dominates the expert path. The ordering is load-dependent: at k=1 the widest
+		configuration leads, at full load the sweet spot does.
+	</figcaption>
+</figure>
+
+<style>
+	.esc {
+		--ep4: #9aa0a6;
+		--ep8: #7c9cf5;
+		--ep16: #16a085;
+		--ep32: #e08b2f;
+		--ep64: #e64a1d;
+		margin: 1.5rem 0 2rem;
+		border: 1px solid var(--sl-color-hairline);
+		background: var(--sl-color-bg);
+	}
+	:global(:root[data-theme='dark']) .esc {
+		--ep4: #8b9199;
+		--ep8: #9db4ff;
+		--ep16: #52d0ad;
+		--ep32: #f0ad4e;
+		--ep64: #ff8a55;
+	}
+	.esc,
+	.esc * { box-sizing: border-box; }
+	.esc header,
+	.esc header div,
+	.esc header strong,
+	.esc header span,
+	.esc .legend,
+	.esc .plot,
+	.esc svg,
+	.esc .strip,
+	.esc .strip-title,
+	.esc .row,
+	.esc .track,
+	.esc figcaption { margin: 0; }
+
+	.esc header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 0.875rem 1rem 0.75rem;
+		border-bottom: 1px solid var(--sl-color-hairline);
+	}
+	.esc header strong,
+	.strip-title strong {
+		display: block;
+		font-size: 0.875rem;
+		color: var(--sl-color-gray-1);
+	}
+	.esc header > div:first-child > span,
+	.strip-title span {
+		display: block;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--sl-color-gray-3);
+		margin-top: 0.15rem;
+	}
+	.legend {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem 0.75rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--sl-color-gray-3);
+	}
+	.legend span { display: inline-flex; align-items: center; gap: 0.3rem; }
+	.legend span.on { color: var(--ep16); font-weight: 700; }
+	.legend i {
+		display: inline-block;
+		flex: 0 0 auto;
+		width: 1.1rem;
+		height: 3px;
+		border-radius: 1px;
+		background: var(--sw);
+	}
+	.legend .ep4 { --sw: var(--ep4); }
+	.legend .ep8 { --sw: var(--ep8); }
+	.legend .ep16 { --sw: var(--ep16); }
+	.legend .ep32 { --sw: var(--ep32); }
+	.legend .ep64 { --sw: var(--ep64); }
+
+	.plot { padding: 0.7rem 0.75rem 0.1rem; }
+	.plot svg {
+		display: block;
+		width: 100%;
+		height: auto;
+		overflow: visible;
+	}
+	.y-tick line,
+	.x-tick line {
+		stroke: var(--sl-color-hairline);
+		stroke-width: 1;
+	}
+	.x-tick line { stroke-dasharray: 2 6; }
+	.y-tick text,
+	.x-tick text,
+	.axis,
+	.unit,
+	.series .end {
+		font-family: var(--sl-font-mono);
+		font-size: 11px;
+		fill: var(--sl-color-gray-3);
+	}
+	.y-tick text { text-anchor: end; }
+	.x-tick text,
+	.axis { text-anchor: middle; }
+	.axis { font-size: 10px; }
+	.unit { font-size: 10px; }
+
+	.series polyline {
+		fill: none;
+		stroke: var(--c);
+		stroke-width: 2.5;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	.series circle {
+		fill: var(--sl-color-bg);
+		stroke: var(--c);
+		stroke-width: 2.25;
+	}
+	.series .end {
+		text-anchor: start;
+		fill: var(--c);
+	}
+	.series .leader {
+		fill: none;
+		stroke: var(--c);
+		stroke-width: 1;
+		opacity: 0.55;
+	}
+	.series.peak polyline { stroke-width: 4; }
+	.series.peak circle { stroke-width: 3; }
+	.series.peak .end { font-weight: 700; }
+	.series.ep4 { --c: var(--ep4); }
+	.series.ep8 { --c: var(--ep8); }
+	.series.ep16 { --c: var(--ep16); }
+	.series.ep32 { --c: var(--ep32); }
+	.series.ep64 { --c: var(--ep64); }
+
+	.strip {
+		padding: 0.8rem 1rem 0.7rem;
+		border-top: 1px solid var(--sl-color-hairline);
+		background: var(--sl-color-bg-sidebar);
+	}
+	.strip-title { margin-bottom: 0.55rem; }
+	.row {
+		display: grid;
+		grid-template-columns: 2.7rem 1fr 2.6rem;
+		align-items: center;
+		gap: 0.5rem;
+		min-height: 1.5rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.6875rem;
+		color: var(--sl-color-gray-2);
+	}
+	.row .ep { color: var(--sl-color-gray-1); }
+	.row.best .ep,
+	.row.best strong { color: var(--ep16); }
+	.row strong {
+		font-size: 0.75rem;
+		color: var(--sl-color-gray-1);
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+	.track {
+		height: 0.55rem;
+		background: var(--sl-color-gray-5);
+	}
+	.track i {
+		display: block;
+		width: var(--w);
+		height: 100%;
+		background: var(--sl-color-gray-4);
+		transform-origin: left center;
+	}
+	.row.best .track i { background: var(--ep16); }
+
+	.esc figcaption {
+		padding: 0.65rem 1rem;
+		font-size: 0.75rem;
+		line-height: 1.55;
+		color: var(--sl-color-gray-3);
+		border-top: 1px solid var(--sl-color-hairline);
+	}
+
+	/* JS adds .motion-ready, so the static frame is the finished chart. */
+	.esc.motion-ready .series polyline {
+		stroke-dasharray: 1;
+		stroke-dashoffset: 1;
+	}
+	.esc.motion-ready .pt circle {
+		transform-box: fill-box;
+		transform-origin: center;
+		transform: scale(0);
+	}
+	.esc.motion-ready .series .end,
+	.esc.motion-ready .series .leader { opacity: 0; }
+	.esc.motion-ready .track i { transform: scaleX(0); }
+
+	.esc.motion-ready.is-visible .series polyline {
+		stroke-dashoffset: 0;
+		transition: stroke-dashoffset 0.7s cubic-bezier(.3,.7,.3,1);
+	}
+	.esc.motion-ready.is-visible .pt circle {
+		transform: scale(1);
+		transition: transform 0.2s ease-out calc(0.08s + var(--d) * 0.6);
+	}
+	.esc.motion-ready.is-visible .series .end {
+		opacity: 1;
+		transition: opacity 0.3s ease 0.6s;
+	}
+	.esc.motion-ready.is-visible .series .leader {
+		opacity: 0.55;
+		transition: opacity 0.3s ease 0.6s;
+	}
+	.esc.motion-ready.is-visible .track i {
+		transform: scaleX(1);
+		transition: transform 0.5s cubic-bezier(.2,.7,.2,1) calc(0.35s + var(--d) * 0.7);
+	}
+
+	@media (max-width: 38rem) {
+		.esc header { flex-direction: column; gap: 0.5rem; }
+		.plot { padding-inline: 0.25rem; }
+	}
+</style>
+
+<script>
+	if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		document.querySelectorAll<HTMLElement>('[data-ep-scaling]').forEach((root) => {
+			root.classList.add('motion-ready');
+			const io = new IntersectionObserver(
+				(entries) => {
+					if (!entries.some((e) => e.isIntersecting)) return;
+					root.classList.add('is-visible');
+					io.disconnect();
+				},
+				{ threshold: 0.25 },
+			);
+			io.observe(root);
+		});
+	}
+</script>

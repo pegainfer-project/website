@@ -1,0 +1,205 @@
+---
+type Kind = 'sync' | 'periodic' | 'schedule' | 'forward' | 'empty' | 'a2await' | 'a2a' | 'chain';
+type Phase = { left: number; width: number; kind: Kind; label?: string };
+
+const vllm: { rank: string; phases: Phase[] }[] = [
+	{ rank: 'r0', phases: [
+		{ left: 0, width: 13, kind: 'schedule', label: 'schedule' },
+		{ left: 13, width: 11, kind: 'sync', label: 'all-reduce' },
+		{ left: 24, width: 22, kind: 'forward', label: 'attn' },
+		{ left: 46, width: 10, kind: 'a2await', label: 'wait' },
+		{ left: 56, width: 7, kind: 'a2a' },
+		{ left: 63, width: 23, kind: 'chain', label: '74 layers + MTP' },
+		{ left: 86, width: 11, kind: 'periodic', label: 'wave*' },
+	] },
+	{ rank: 'r1', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 11, kind: 'sync' },
+		{ left: 24, width: 26, kind: 'forward', label: 'attn' },
+		{ left: 50, width: 6, kind: 'a2await' },
+		{ left: 56, width: 7, kind: 'a2a' },
+		{ left: 63, width: 23, kind: 'chain' },
+		{ left: 86, width: 11, kind: 'periodic' },
+	] },
+	{ rank: 'r2', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 11, kind: 'sync' },
+		{ left: 24, width: 32, kind: 'forward', label: 'slowest attn' },
+		{ left: 56, width: 7, kind: 'a2a' },
+		{ left: 63, width: 23, kind: 'chain' },
+		{ left: 86, width: 11, kind: 'periodic' },
+	] },
+	{ rank: 'r3', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 11, kind: 'sync' },
+		{ left: 24, width: 15, kind: 'empty', label: 'dummy' },
+		{ left: 39, width: 17, kind: 'a2await', label: 'wait' },
+		{ left: 56, width: 7, kind: 'a2a' },
+		{ left: 63, width: 23, kind: 'chain' },
+		{ left: 86, width: 11, kind: 'periodic' },
+	] },
+];
+
+const pega: { rank: string; phases: Phase[] }[] = [
+	{ rank: 'r0', phases: [
+		{ left: 0, width: 13, kind: 'schedule', label: 'schedule' },
+		{ left: 13, width: 22, kind: 'forward', label: 'attn' },
+		{ left: 35, width: 10, kind: 'a2await', label: 'wait' },
+		{ left: 45, width: 7, kind: 'a2a' },
+		{ left: 52, width: 23, kind: 'chain', label: '74 layers + MTP' },
+	] },
+	{ rank: 'r1', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 26, kind: 'forward', label: 'attn' },
+		{ left: 39, width: 6, kind: 'a2await' },
+		{ left: 45, width: 7, kind: 'a2a' },
+		{ left: 52, width: 23, kind: 'chain' },
+	] },
+	{ rank: 'r2', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 32, kind: 'forward', label: 'slowest attn' },
+		{ left: 45, width: 7, kind: 'a2a' },
+		{ left: 52, width: 23, kind: 'chain' },
+	] },
+	{ rank: 'r3', phases: [
+		{ left: 0, width: 13, kind: 'schedule' },
+		{ left: 13, width: 15, kind: 'empty', label: 'padding' },
+		{ left: 28, width: 17, kind: 'a2await', label: 'wait' },
+		{ left: 45, width: 7, kind: 'a2a' },
+		{ left: 52, width: 23, kind: 'chain' },
+	] },
+];
+
+const ariaLabel = 'Both engines run the same scheduling, attention, all-to-all, and remaining MoE layers. vLLM v1 adds a cross-DP all-reduce to align batch shapes before each forward plus periodic wave/stop checks from a coordinator. Pegainfer drops separate DP synchronization; fast or idle ranks align directly at the DeepEP all-to-all.';
+---
+
+<figure class="sfd not-content" data-sync-free role="img" aria-label={ariaLabel}>
+	<header>
+		<strong>DP coordination, one decode step</strong>
+		<span>same compute · no separate DP sync barriers</span>
+	</header>
+
+	<section class="engine vllm">
+		<div class="engine-head"><b>vLLM v1</b><span>per-step shape sync + periodic wave check</span></div>
+		<div class="annotations" aria-hidden="true">
+			<span style="--mid:18.5">shape sync</span>
+			<span style="--mid:59.5">A2A</span>
+			<span class="right" style="--mid:91.5">stop / wave*</span>
+		</div>
+		<div class="timeline">
+			<div class="playhead" aria-hidden="true"></div>
+			{vllm.map((lane) => (
+				<div class="lane"><b>{lane.rank}</b><div class="track">
+					{lane.phases.map((p) => <i class:list={['phase', p.kind]} style={`--left:${p.left};--width:${p.width}`} data-left={p.left} data-width={p.width}>{p.label && <small>{p.label}</small>}</i>)}
+				</div></div>
+			))}
+		</div>
+	</section>
+
+	<section class="engine pega">
+		<div class="engine-head"><b>Pegainfer</b><span>no coordinator · A2A sets the cadence</span></div>
+		<div class="annotations" aria-hidden="true">
+			<span style="--mid:48.5">A2A</span>
+		</div>
+		<div class="timeline">
+			<div class="playhead" aria-hidden="true"></div>
+			{pega.map((lane) => (
+				<div class="lane"><b>{lane.rank}</b><div class="track">
+					{lane.phases.map((p) => <i class:list={['phase', p.kind]} style={`--left:${p.left};--width:${p.width}`} data-left={p.left} data-width={p.width}>{p.label && <small>{p.label}</small>}</i>)}
+				</div></div>
+			))}
+		</div>
+	</section>
+
+	<footer>
+		<div class="legend">
+			<span><i class="schedule"></i>schedule</span>
+			<span><i class="sync"></i>DP sync</span>
+			<span><i class="forward"></i>attention</span>
+			<span><i class="empty"></i>dummy / padding</span>
+			<span><i class="a2await"></i>A2A wait</span>
+			<span><i class="a2a"></i>A2A</span>
+			<span><i class="chain"></i>remaining layers</span>
+		</div>
+		<p class="note">*vLLM v1 runs the global stop check every 32 steps and broadcasts wave start/stop from a coordinator, not on every step.</p>
+	</footer>
+</figure>
+
+<style>
+	.sfd { --blue:#4c63e8; --orange:#d95c27; --green:#11866f; --violet:#7b61c9; margin:1.5rem 0 2rem; border:1px solid var(--sl-color-hairline); background:var(--sl-color-bg); }
+	:global(:root[data-theme='dark']) .sfd { --blue:#8b9cff; --orange:#ff9566; --green:#50d0b0; --violet:#b5a0ff; }
+	.sfd,.sfd * { box-sizing:border-box; }
+	.sfd :where(header,section,div,footer,p,i,small) { margin:0; }
+	.sfd header { padding:.85rem 1rem .72rem; border-bottom:1px solid var(--sl-color-hairline); }
+	.sfd header strong { display:block; font-size:.9rem; color:var(--sl-color-gray-1); }
+	.sfd header span { display:block; margin-top:.15rem; font:.72rem var(--sl-font-mono); color:var(--sl-color-gray-3); }
+	.engine { padding:.8rem 1rem .9rem; }
+	.engine + .engine { border-top:1px solid var(--sl-color-hairline); background:color-mix(in srgb,var(--green) 2.5%,var(--sl-color-bg)); }
+	.engine-head { display:flex; align-items:baseline; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
+	.engine-head b { font-size:.82rem; color:var(--sl-color-gray-1); }
+	.engine-head span { font:.66rem var(--sl-font-mono); color:var(--sl-color-gray-3); }
+	.annotations { position:relative; height:1.55rem; margin:.45rem 0 .2rem 1.85rem!important; border-bottom:1px solid var(--sl-color-hairline); }
+	.annotations::after { content:''; position:absolute; right:0; bottom:-3px; border-left:5px solid var(--sl-color-hairline); border-top:2.5px solid transparent; border-bottom:2.5px solid transparent; }
+	.annotations span { position:absolute; left:calc(var(--mid)*1%); transform:translateX(-50%); bottom:.38rem; font:.62rem/1 var(--sl-font-mono); color:var(--orange); white-space:nowrap; }
+	.annotations span::after { content:''; position:absolute; left:50%; top:calc(100% + 2px); height:.36rem; border-left:1px solid var(--orange); }
+	.annotations span.right { transform:translateX(-72%); }
+	.annotations span.right::after { left:72%; }
+	.timeline { position:relative; }
+	.lane { display:grid; grid-template-columns:1.5rem 1fr; align-items:center; gap:.35rem; height:1.7rem; }
+	.lane>b { font:.66rem var(--sl-font-mono); color:var(--sl-color-gray-3); }
+	.track { position:relative; height:1.15rem; overflow:hidden; background:color-mix(in srgb,var(--sl-color-gray-5) 70%,transparent); }
+	.phase { position:absolute; left:calc(var(--left)*1%); width:calc(var(--width)*1%); top:0; bottom:0; display:flex; align-items:center; justify-content:center; overflow:hidden; font-style:normal; }
+	.phase small { padding:0 .18rem; font:.58rem/1 var(--sl-font-mono); color:white; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+	.phase.sync { background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--orange) 55%,transparent) 0 3px,transparent 3px 6px); border-inline:1px solid var(--orange); }
+	.phase.sync small { color:var(--sl-color-gray-1); font-weight:600; }
+	.phase.periodic { background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--orange) 28%,transparent) 0 3px,transparent 3px 6px); border-inline:1px dashed var(--orange); }
+	.phase.periodic small { color:var(--orange); }
+	.phase.schedule { background:color-mix(in srgb,var(--violet) 78%,var(--sl-color-bg)); }
+	.phase.forward { background:var(--blue); }
+	.phase.empty { background:repeating-linear-gradient(135deg,var(--green) 0 3px,color-mix(in srgb,var(--green) 45%,transparent) 3px 6px); }
+	.phase.a2await { background:repeating-linear-gradient(135deg,transparent 0 4px,color-mix(in srgb,var(--orange) 30%,transparent) 4px 5px); border-block:1px dashed var(--orange); }
+	.phase.a2await small { color:var(--orange); }
+	.phase.a2a { background:var(--orange); }
+	.phase.chain { background:repeating-linear-gradient(90deg,var(--blue) 0 3px,color-mix(in srgb,var(--blue) 22%,transparent) 3px 6px); }
+	.phase.chain small { background:color-mix(in srgb,var(--sl-color-bg) 82%,transparent); color:var(--sl-color-gray-1); padding:.08rem .22rem; border-radius:2px; }
+	.playhead { display:none; position:absolute; z-index:4; left:1.85rem; top:-.12rem; bottom:0; width:1px; background:var(--green); pointer-events:none; }
+	.playhead::before { content:''; position:absolute; left:-.17rem; top:-.12rem; width:.35rem; height:.35rem; border-radius:50%; background:var(--green); }
+	.motion-ready .playhead { display:block; opacity:0; }
+	.sfd footer { padding:.65rem 1rem .72rem; border-top:1px solid var(--sl-color-hairline); }
+	.legend { display:flex; flex-wrap:wrap; gap:.4rem .9rem; font:.64rem var(--sl-font-mono); color:var(--sl-color-gray-2); }
+	.legend span { display:flex; align-items:center; gap:.3rem; }
+	.legend i { width:.6rem; height:.6rem; flex-shrink:0; }
+	.legend .schedule { background:color-mix(in srgb,var(--violet) 78%,var(--sl-color-bg)); }
+	.legend .sync { background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--orange) 55%,transparent) 0 2px,transparent 2px 4px); border:1px solid var(--orange); }
+	.legend .forward { background:var(--blue); }
+	.legend .empty { background:var(--green); }
+	.legend .a2await { border-block:1px dashed var(--orange); }
+	.legend .a2a { background:var(--orange); }
+	.legend .chain { background:repeating-linear-gradient(90deg,var(--blue) 0 2px,transparent 2px 4px); }
+	.note { margin-top:.45rem!important; font:.64rem/1.4 var(--sl-font-mono); color:var(--sl-color-gray-3); }
+	@media(max-width:40rem){
+		.engine { padding-inline:.75rem; }
+		.phase small { font-size:.5rem; }
+		.annotations span { font-size:.54rem; }
+	}
+</style>
+
+<script>
+	if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		document.querySelectorAll<HTMLElement>('[data-sync-free]').forEach((root) => {
+			root.classList.add('motion-ready');
+			const animations: Animation[] = [];
+			const duration = 6800;
+			root.querySelectorAll<HTMLElement>('.playhead').forEach((el) => animations.push(el.animate([
+				{ left:'1.85rem',opacity:0 },{ left:'1.85rem',opacity:1,offset:.04 },
+				{ left:'calc(100% - 1px)',opacity:1,offset:.94 },{ left:'calc(100% - 1px)',opacity:0 },
+			],{duration,iterations:Infinity,easing:'linear'})));
+			root.querySelectorAll<HTMLElement>('[data-left][data-width]').forEach((el) => {
+				const l=Number(el.dataset.left)/100, r=Math.min(.98,l+Number(el.dataset.width)/100);
+				animations.push(el.animate([{opacity:.58},{opacity:.58,offset:Math.max(0,l-.01)},{opacity:1,offset:l},{opacity:1,offset:r},{opacity:.76,offset:Math.min(.99,r+.02)},{opacity:.76}],{duration,iterations:Infinity,easing:'linear'}));
+			});
+			animations.forEach((a)=>a.pause());
+			new IntersectionObserver((entries)=>animations.forEach((a)=>entries.some((e)=>e.isIntersecting)?a.play():a.pause()),{threshold:.15}).observe(root);
+		});
+	}
+</script>
